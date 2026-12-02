@@ -11,6 +11,13 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import { Bridge, parseJsonRpcMessage } from '../bridge'
 
+// Read before any test mocks fs; the pinned version lives only in package.json.
+const pinnedVersion = (
+  JSON.parse(fs.readFileSync('package.json', 'utf8')) as {
+    dependencies: Record<string, string>
+  }
+).dependencies['chrome-devtools-mcp']
+
 interface FakeStdin {
   writable: boolean
   written: string[]
@@ -204,13 +211,18 @@ afterEach(() => {
 describe('Child dependency compatibility', () => {
   it('rejects an unexpected child version before spawning', () => {
     vi.mocked(spawn).mockClear()
+    // Only fake the child's metadata; the bridge also reads its own package.json.
+    const realRead = fs.readFileSync.bind(fs) as (...args: unknown[]) => unknown
     const read = vi
       .spyOn(fs, 'readFileSync')
-      .mockReturnValue(JSON.stringify({ version: '0.0.0', bin: {} }))
+      .mockImplementation(((...args: unknown[]) =>
+        String(args[0]).includes('chrome-devtools-mcp')
+          ? JSON.stringify({ version: '0.0.0', bin: {} })
+          : realRead(...args)) as typeof fs.readFileSync)
     try {
       expect(() => {
         bridge.start()
-      }).toThrow('expected version 1.14.0')
+      }).toThrow(`expected version ${pinnedVersion}`)
       expect(spawn).not.toHaveBeenCalled()
     } finally {
       read.mockRestore()
@@ -236,7 +248,7 @@ describe('Bridge diagnostics redaction', () => {
         expect(output).not.toContain(secret)
       }
       expect(vi.mocked(spawn).mock.calls[0][0]).toBe(process.execPath)
-      expect(output).toContain('chrome-devtools-mcp 1.14.0')
+      expect(output).toContain(`chrome-devtools-mcp ${pinnedVersion}`)
       expect(vi.mocked(spawn).mock.calls[0][1]).toEqual([
         expect.stringContaining('chrome-devtools-mcp.js'),
         '--browserUrl=http://u:p@h:1/?t=s',

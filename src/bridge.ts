@@ -302,11 +302,18 @@ export class Bridge {
     // eslint-disable-next-line unicorn/prefer-module
     const packagePath = require.resolve('chrome-devtools-mcp/package.json')
     const metadata: unknown = JSON.parse(fs.readFileSync(packagePath, 'utf8'))
+    // The pinned version in this package's own package.json (kept current by
+    // Renovate) is the single source of truth; resolves from src/ and build/.
+    const own = JSON.parse(
+      // eslint-disable-next-line unicorn/prefer-module
+      fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8')
+    ) as { dependencies: Record<string, string> }
+    const expectedVersion = own.dependencies['chrome-devtools-mcp']
     if (
       typeof metadata !== 'object' ||
       metadata === null ||
       !('version' in metadata) ||
-      metadata.version !== '1.14.0' ||
+      metadata.version !== expectedVersion ||
       !('bin' in metadata) ||
       typeof metadata.bin !== 'object' ||
       metadata.bin === null ||
@@ -315,7 +322,7 @@ export class Bridge {
         './out/Default/gen/src/bin/chrome-devtools-mcp.js'
     ) {
       throw new Error(
-        'Unsupported chrome-devtools-mcp installation; expected version 1.14.0'
+        `Unsupported chrome-devtools-mcp installation; expected version ${expectedVersion}`
       )
     }
     const entry = path.resolve(
