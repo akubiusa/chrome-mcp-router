@@ -306,7 +306,7 @@ export class Bridge {
       typeof metadata !== 'object' ||
       metadata === null ||
       !('version' in metadata) ||
-      metadata.version !== '1.13.0' ||
+      metadata.version !== '1.14.0' ||
       !('bin' in metadata) ||
       typeof metadata.bin !== 'object' ||
       metadata.bin === null ||
@@ -315,7 +315,7 @@ export class Bridge {
         './out/Default/gen/src/bin/chrome-devtools-mcp.js'
     ) {
       throw new Error(
-        'Unsupported chrome-devtools-mcp installation; expected version 1.13.0'
+        'Unsupported chrome-devtools-mcp installation; expected version 1.14.0'
       )
     }
     const entry = path.resolve(

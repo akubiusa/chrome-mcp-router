@@ -210,7 +210,7 @@ describe('Child dependency compatibility', () => {
     try {
       expect(() => {
         bridge.start()
-      }).toThrow('expected version 1.13.0')
+      }).toThrow('expected version 1.14.0')
       expect(spawn).not.toHaveBeenCalled()
     } finally {
       read.mockRestore()
@@ -236,7 +236,7 @@ describe('Bridge diagnostics redaction', () => {
         expect(output).not.toContain(secret)
       }
       expect(vi.mocked(spawn).mock.calls[0][0]).toBe(process.execPath)
-      expect(output).toContain('chrome-devtools-mcp 1.13.0')
+      expect(output).toContain('chrome-devtools-mcp 1.14.0')
       expect(vi.mocked(spawn).mock.calls[0][1]).toEqual([
         expect.stringContaining('chrome-devtools-mcp.js'),
         '--browserUrl=http://u:p@h:1/?t=s',
