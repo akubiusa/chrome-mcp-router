@@ -42,7 +42,7 @@ Data flow: `MCP client (stdin/stdout) <-> Bridge <-> chrome-devtools-mcp (child 
 - `src/health-monitor.ts`: `HealthMonitor extends EventTarget`. Polls Chrome every 3 seconds and dispatches `connected` / `disconnected` / `reconnected`.
 - `src/config.ts`: loads and validates the config file, resolves a project name to a `browserUrl`, and validates that a URL is `http(s)`.
 - `src/redact.ts`: `redactUrl` / `redactArgs`, pure helpers that mask URL userinfo, query values, and passthrough argument values in stderr diagnostics (never throw).
-- `src/__tests__/`: Vitest unit tests for `config.ts`, `health-monitor.ts`, and `redact.ts`. `bridge.test.ts` covers `parseJsonRpcMessage` and the `Bridge` lifecycle (initialize replay, in-flight request failure) with a mocked child process, health monitor, and readline; still verify reconnect behavior manually by killing and restarting Chrome against a live `--browserUrl`.
+- `src/__tests__/`: Vitest unit tests for `config.ts`, `health-monitor.ts`, and `redact.ts`. `bridge.test.ts` covers `parseJsonRpcMessage` and the `Bridge` lifecycle (initialize replay, in-flight request failure, `--project` `browserUrl` re-resolution, pending-queue eviction, the "Chrome is not connected" error when no child runs, stdin close/`onExit`, respawn on unexpected child exit, child output forwarding) with a mocked child process, health monitor, readline, and `../config` `resolveProject` (the real validators are kept); `config.test.ts` covers every config validation rejection with its exact stderr output, and `redact.test.ts` covers URL and argument edge cases; still verify reconnect behavior manually by killing and restarting Chrome against a live `--browserUrl`.
 
 ## Conventions
 
@@ -50,7 +50,7 @@ Data flow: `MCP client (stdin/stdout) <-> Bridge <-> chrome-devtools-mcp (child 
 - `stdout` is the MCP JSON-RPC channel: never write anything but valid MCP JSON-RPC to it. Log diagnostics to `stderr` (`process.stderr.write`).
 - Pass external input (config JSON, incoming JSON-RPC) through the existing validators (`validateConfig`, `parseJsonRpcMessage`, `isValidBrowserUrl`) instead of trusting its shape.
 - Do not throw out of the reconnect and health paths; errors there are caught and logged so the bridge stays alive.
-- Tests mock `node:fs` and `node:http`; follow that pattern instead of touching the real filesystem or network.
+- Tests mock `node:fs`, `node:http`, and `node:https`; follow that pattern instead of touching the real filesystem or network.
 - Update `README.md` and `README.ja.md` when CLI options, the config schema, or behavior change, and update this file when commands or the structure change.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/); branches follow [Conventional Branch](https://conventional-branch.github.io) short form (`feat/...`, `fix/...`).
 - Do not commit to Renovate PRs. Never commit secrets; `browserUrl` values are local debug endpoints, so do not hardcode real hosts.

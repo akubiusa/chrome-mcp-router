@@ -10,6 +10,7 @@ import {
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import { Bridge, parseJsonRpcMessage } from '../bridge'
+import { resolveProject } from '../config'
 
 // Read before any test mocks fs; the pinned version lives only in package.json.
 const pinnedVersion = (
@@ -39,6 +40,8 @@ interface FakeReadline {
 
 interface FakeMonitor extends EventTarget {
   isConnected: boolean
+  stop: ReturnType<typeof vi.fn>
+  updateBrowserUrl: ReturnType<typeof vi.fn>
 }
 
 const h = await vi.hoisted(async () => {
@@ -82,6 +85,11 @@ vi.mock('node:readline', () => ({
   },
 }))
 
+vi.mock('../config', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../config')>()),
+  resolveProject: vi.fn(),
+}))
+
 vi.mock('../health-monitor', () => ({
   HealthMonitor: class extends EventTarget {
     isConnected = false
@@ -95,8 +103,10 @@ vi.mock('../health-monitor', () => ({
   },
 }))
 
-const DISCONNECTED_MESSAGE =
+const CHILD_EXITED_MESSAGE =
   'chrome-devtools-mcp exited before responding. The request was not retried because it may already have had side effects.'
+const CHROME_UNAVAILABLE_MESSAGE =
+  'Chrome is not connected. Waiting for Chrome to restart.'
 
 let bridge: Bridge
 let stdoutLines: string[]
@@ -183,6 +193,7 @@ function chromeBecomesAvailable(): void {
 
 beforeEach(() => {
   vi.useFakeTimers()
+  vi.mocked(resolveProject).mockReset()
   h.spawned.length = 0
   h.readlines.clear()
   h.state.monitor = null
@@ -200,8 +211,9 @@ beforeEach(() => {
   })
 })
 
-afterEach(() => {
+afterEach(async () => {
   bridge.stop()
+  await flush()
   process.stdin.removeAllListeners('end')
   stdoutSpy.mockRestore()
   stderrSpy.mockRestore()
@@ -348,17 +360,18 @@ describe('Bridge lifecycle: initialize response', () => {
   })
 })
 
+const toolCall = (id: number): object => ({
+  jsonrpc: '2.0',
+  id,
+  method: 'tools/call',
+  params: {},
+})
+
 describe('Bridge lifecycle: in-flight requests', () => {
-  const toolCall = (id: number): object => ({
-    jsonrpc: '2.0',
-    id,
-    method: 'tools/call',
-    params: {},
-  })
   const disconnected = (id: number): object => ({
     jsonrpc: '2.0',
     id,
-    error: { code: -32_000, message: DISCONNECTED_MESSAGE },
+    error: { code: -32_000, message: CHILD_EXITED_MESSAGE },
   })
 
   it('answers an unanswered request with an error when the child exits and does not retry it', async () => {
@@ -437,7 +450,7 @@ describe('Bridge lifecycle: child generations', () => {
       {
         jsonrpc: '2.0',
         id: 7,
-        error: { code: -32_000, message: DISCONNECTED_MESSAGE },
+        error: { code: -32_000, message: CHILD_EXITED_MESSAGE },
       },
     ])
     await vi.advanceTimersByTimeAsync(4999)
@@ -468,7 +481,11 @@ describe('Bridge lifecycle: child generations', () => {
     h.spawned[1].emit('error', new Error('spawn npx EACCES'))
     await flush()
     expect(toClient()).toEqual([
-      expect.objectContaining({ id: 8, error: expect.anything() }),
+      {
+        jsonrpc: '2.0',
+        id: 8,
+        error: { code: -32_000, message: CHROME_UNAVAILABLE_MESSAGE },
+      },
     ])
     await vi.advanceTimersByTimeAsync(5000)
     expect(h.spawned).toHaveLength(3)
@@ -528,7 +545,7 @@ describe('Bridge lifecycle: child generations', () => {
       {
         jsonrpc: '2.0',
         id: 42,
-        error: { code: -32_000, message: DISCONNECTED_MESSAGE },
+        error: { code: -32_000, message: CHILD_EXITED_MESSAGE },
       },
     ])
   })
@@ -557,7 +574,11 @@ describe('Bridge lifecycle: child generations', () => {
     clientSends({ jsonrpc: '2.0', id: 12, method: 'tools/list' })
     await vi.advanceTimersByTimeAsync(10_000)
     expect(toClient()).toEqual([
-      expect.objectContaining({ id: 12, error: expect.anything() }),
+      {
+        jsonrpc: '2.0',
+        id: 12,
+        error: { code: -32_000, message: CHROME_UNAVAILABLE_MESSAGE },
+      },
     ])
     await vi.advanceTimersByTimeAsync(5000)
     expect(h.spawned).toHaveLength(1)
@@ -605,6 +626,219 @@ describe('Bridge lifecycle: child generations', () => {
     replacement.emit('exit', 0)
     await vi.advanceTimersByTimeAsync(20_000)
     expect(h.spawned).toHaveLength(2)
+  })
+})
+
+describe('Bridge lifecycle: Chrome unavailable', () => {
+  const unavailable = (id: number): object => ({
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32_000, message: CHROME_UNAVAILABLE_MESSAGE },
+  })
+
+  it('answers a request with an error but not initialize or notifications when no child is running', () => {
+    startWithoutChild()
+
+    clientSends({ jsonrpc: '2.0', id: 5, method: 'tools/list' })
+    clientSends(initRequest)
+    clientSends({ jsonrpc: '2.0', method: 'notifications/cancelled' })
+
+    expect(toClient()).toEqual([unavailable(5)])
+  })
+
+  it('evicts the oldest queued request with an error once 500 messages are queued', async () => {
+    const first = startWithLiveChild()
+    completeHandshake(first)
+    stdoutLines.length = 0
+    restartChildWhileChromeIsUp()
+
+    for (let id = 1; id <= 501; id++) {
+      clientSends(toolCall(id))
+    }
+
+    expect(toClient()).toEqual([unavailable(1)])
+    await flush()
+    childSays(h.spawned[1], initResult)
+    await flush()
+    expect(toChild(h.spawned[1])).toEqual([
+      initRequest,
+      initializedNotification,
+      ...Array.from({ length: 500 }, (_, index) => toolCall(index + 2)),
+    ])
+  })
+
+  it.each([
+    ['a notification', JSON.stringify(initializedNotification)],
+    ['a line that is not JSON', 'not json'],
+    ['an initialize request', JSON.stringify(initRequest)],
+  ])('does not answer an evicted oldest message that is %s', (_name, line) => {
+    const first = startWithLiveChild()
+    completeHandshake(first)
+    stdoutLines.length = 0
+    restartChildWhileChromeIsUp()
+
+    readlineFor(process.stdin).emit('line', line)
+    for (let id = 2; id <= 501; id++) {
+      clientSends(toolCall(id))
+    }
+
+    expect(toClient()).toEqual([])
+  })
+})
+
+describe('Bridge --project re-resolution', () => {
+  const initialUrl = 'http://127.0.0.1:9222'
+  const changedUrl = 'http://127.0.0.1:9333'
+  const keepingLine = `Keeping current browserUrl: ${initialUrl}/\n`
+
+  function startProjectBridge(browserUrl = initialUrl): FakeChild {
+    bridge = new Bridge({
+      browserUrl,
+      projectName: 'app',
+      passthroughArgs: [],
+    })
+    vi.mocked(spawn).mockClear()
+    return startWithLiveChild()
+  }
+
+  function stderrOutput(): string {
+    return stderrSpy.mock.calls.map(([chunk]) => String(chunk)).join('')
+  }
+
+  it('does nothing while the resolved URL is unchanged', async () => {
+    startProjectBridge()
+    vi.mocked(resolveProject).mockReturnValue(initialUrl)
+
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(resolveProject).toHaveBeenCalledWith('app')
+    expect(monitor().updateBrowserUrl).not.toHaveBeenCalled()
+    expect(h.spawned).toHaveLength(1)
+  })
+
+  it('switches the monitor to a changed URL and restarts the child with it', async () => {
+    startProjectBridge()
+    vi.mocked(resolveProject).mockReturnValue(changedUrl)
+
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(monitor().updateBrowserUrl).toHaveBeenCalledExactlyOnceWith(
+      changedUrl
+    )
+    expect(h.spawned).toHaveLength(2)
+    expect(vi.mocked(spawn).mock.calls.at(-1)?.[1]).toEqual([
+      expect.stringContaining('chrome-devtools-mcp.js'),
+      `--browserUrl=${changedUrl}`,
+    ])
+  })
+
+  it('keeps the current URL when the project is no longer in the config', async () => {
+    startProjectBridge()
+    vi.mocked(resolveProject).mockReturnValue(null)
+
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(monitor().updateBrowserUrl).not.toHaveBeenCalled()
+    expect(h.spawned).toHaveLength(1)
+    expect(stderrOutput()).toContain(
+      `[bridge] Project "app" no longer found in config. ${keepingLine}`
+    )
+  })
+
+  it('keeps the current URL when the resolved URL is invalid without logging it', async () => {
+    startProjectBridge()
+    vi.mocked(resolveProject).mockReturnValue('ftp://u:p@h:1/?t=s')
+
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(monitor().updateBrowserUrl).not.toHaveBeenCalled()
+    expect(h.spawned).toHaveLength(1)
+    expect(stderrOutput()).toContain(
+      `[bridge] Resolved browserUrl for project "app" is invalid: [invalid URL]. ${keepingLine}`
+    )
+    expect(stderrOutput()).not.toContain('u:p')
+  })
+
+  it('does not log credentials of the old or new URL when it changes', async () => {
+    startProjectBridge('http://u:p@h:1/?t=s')
+    vi.mocked(resolveProject).mockReturnValue('http://u2:p2@h:2/?t=s2')
+
+    await vi.advanceTimersByTimeAsync(5000)
+
+    const output = stderrOutput()
+    expect(output).toContain(
+      '[bridge] browserUrl changed for project "app": http://***:***@h:1/?t=*** -> http://***:***@h:2/?t=***. Restarting child process\n'
+    )
+    for (const secret of ['u:p', 'u2:p2', 't=s']) {
+      expect(output).not.toContain(secret)
+    }
+  })
+})
+
+describe('Bridge lifecycle: stdin and child exit', () => {
+  it('stops the bridge and calls onExit once when stdin closes', () => {
+    const onExit = vi.fn()
+    bridge = new Bridge({
+      browserUrl: 'http://127.0.0.1:9222',
+      passthroughArgs: [],
+      onExit,
+    })
+    const child = startWithLiveChild()
+    const kill = vi.spyOn(child, 'kill')
+
+    process.stdin.emit('end')
+
+    expect(readlineFor(process.stdin).close).toHaveBeenCalledOnce()
+    expect(monitor().stop).toHaveBeenCalledOnce()
+    expect(kill).toHaveBeenCalledExactlyOnceWith('SIGTERM')
+    expect(onExit).toHaveBeenCalledOnce()
+  })
+
+  it('restarts the child and replays the handshake when it exits while Chrome is up', async () => {
+    const first = startWithLiveChild()
+    completeHandshake(first)
+
+    first.emit('exit', 1)
+    await flush()
+
+    expect(h.spawned).toHaveLength(2)
+    expect(toChild(h.spawned[1])).toEqual([initRequest])
+    childSays(h.spawned[1], initResult)
+    await flush()
+    expect(toChild(h.spawned[1])).toEqual([
+      initRequest,
+      initializedNotification,
+    ])
+    expect(toClient()).toEqual([initResult])
+  })
+
+  it('does not restart the child when it exits after stop()', async () => {
+    const first = startWithLiveChild()
+    completeHandshake(first)
+
+    bridge.stop()
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(h.spawned).toHaveLength(1)
+  })
+})
+
+describe('Bridge child output forwarding', () => {
+  it('forwards notifications and non-JSON lines from the child unchanged', () => {
+    const child = startWithLiveChild()
+    completeHandshake(child)
+    stdoutLines.length = 0
+    const notification = JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'notifications/message',
+      params: { level: 'info' },
+    })
+
+    readlineFor(child.stdout).emit('line', notification)
+    clientSends(toolCall(3))
+    readlineFor(child.stdout).emit('line', 'not json')
+
+    expect(stdoutLines).toEqual([notification, 'not json'])
   })
 })
 

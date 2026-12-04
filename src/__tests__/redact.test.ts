@@ -40,6 +40,26 @@ describe('redactUrl', () => {
     expect(out).not.toContain(secret)
   })
 
+  it('keeps an IPv6 host intact', () => {
+    expect(redactUrl('http://[::1]:9222/')).toBe('http://[::1]:9222/')
+  })
+
+  it('redacts percent-encoded userinfo', () => {
+    expect(redactUrl('http://us%40er:p%3Ass@h:1/')).toBe('http://***:***@h:1/')
+  })
+
+  it('redacts every occurrence of a repeated query key', () => {
+    expect(redactUrl('http://h:1/?a=1&a=2')).toBe('http://h:1/?a=***&a=***')
+  })
+
+  it('redacts the value of an empty query key', () => {
+    expect(redactUrl('http://h:1/?=v')).toBe('http://h:1/?=***')
+  })
+
+  it('skips empty query segments', () => {
+    expect(redactUrl('http://h:1/?a=1&&b=2')).toBe('http://h:1/?a=***&b=***')
+  })
+
   it('never contains the original secrets', () => {
     const out = redactUrl('http://u:p4ss@h:1/x?t=s3cret#f1')
     for (const secret of ['u:p4ss', 'p4ss', 's3cret', 'f1']) {
@@ -57,5 +77,21 @@ describe('redactArgs', () => {
 
   it('treats single-dash flags like double-dash flags', () => {
     expect(redactArgs(['-k=v', '-x'])).toEqual(['-k=***', '-x'])
+  })
+
+  it('returns an empty array for no arguments', () => {
+    expect(redactArgs([])).toEqual([])
+  })
+
+  it('masks an empty flag value', () => {
+    expect(redactArgs(['--k='])).toEqual(['--k=***'])
+  })
+
+  it('masks everything after the first equals sign', () => {
+    expect(redactArgs(['--k=a=b'])).toEqual(['--k=***'])
+  })
+
+  it('keeps a bare dash as is', () => {
+    expect(redactArgs(['-'])).toEqual(['-'])
   })
 })
